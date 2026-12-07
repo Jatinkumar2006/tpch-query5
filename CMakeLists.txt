@@ -5,6 +5,12 @@ project(tpch_query5 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 11)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# Build with optimizations unless the user asks for something else.
+# Without this, CMake compiles with no optimization (-O0), which is very slow.
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
 # Add executable target
 add_executable(tpch_query5 src/main.cpp src/query5.cpp)
 
@@ -16,4 +22,4 @@ find_package(Threads REQUIRED)
 target_link_libraries(tpch_query5 PRIVATE Threads::Threads)
 
 # Install target (optional)
-# install(TARGETS tpch_query5 DESTINATION bin) 
+# install(TARGETS tpch_query5 DESTINATION bin)
