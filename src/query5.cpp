@@ -16,19 +16,6 @@
 // Generic helpers
 // ---------------------------------------------------------------
 
-// Runs fn(thread_id, begin, end) on num_threads threads, splitting [0, total) into equal ranges
-template <typename F>
-static void parallelFor(int num_threads, size_t total, F fn) {
-    std::vector<std::thread> threads;
-    size_t chunk = (total + num_threads - 1) / num_threads;
-    for (int t = 0; t < num_threads; ++t) {
-        size_t b = std::min(total, static_cast<size_t>(t) * chunk);
-        size_t e = std::min(total, b + chunk);
-        threads.emplace_back(fn, t, b, e);
-    }
-    for (auto& th : threads) th.join();
-}
-
 // Converts "1994-01-01" to 19940101 (integer comparison is faster than string comparison)
 static int dateToInt(const std::string& d) {
     int v = 0;
@@ -105,14 +92,14 @@ static inline void skipRestOfLine(const char*& p, const char* end) {
 }
 
 // ---------------------------------------------------------------
-// Parallel table loader.
-// The file is memory-mapped and cut into num_threads byte ranges. Each range is moved forward
-// to the next line start, so every thread parses only complete lines into its own vector.
-// The per-thread vectors are then concatenated.
-// parseLine(p, end, out) must parse ONE line starting at p, append to out and advance p.
+// File chunking.
+// The file is memory-mapped and cut into num_threads byte ranges. Each range start is moved
+// forward to the next line start, so every thread parses only complete lines.
+// forEachChunk runs fn(chunk_index, begin, end) on one thread per chunk and waits for all of them.
+// No thread ever stores a big result: fn aggregates into small per-thread state.
 // ---------------------------------------------------------------
-template <typename T, typename F>
-static bool loadTable(const std::string& path, int num_threads, std::vector<T>& out, F parseLine) {
+template <typename F>
+static bool forEachChunk(const std::string& path, int num_threads, F fn) {
     int fd = open(path.c_str(), O_RDONLY);
     if (fd < 0) {
         std::cerr << "Cannot open file: " << path << std::endl;
@@ -125,12 +112,10 @@ static bool loadTable(const std::string& path, int num_threads, std::vector<T>& 
         return false;
     }
     size_t size = static_cast<size_t>(st.st_size);
-    out.clear();
     if (size == 0) {
         close(fd);
         return true;
     }
-
     void* map = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
     if (map == MAP_FAILED) {
@@ -152,31 +137,28 @@ static bool loadTable(const std::string& path, int num_threads, std::vector<T>& 
         bound[i] = nl ? static_cast<size_t>(static_cast<const char*>(nl) - data) + 1 : size;
     }
 
-    std::vector<std::vector<T>> parts(n);
     std::vector<std::thread> threads;
-    for (int i = 0; i < n; ++i) {
-        threads.emplace_back([&, i]() {
-            const char* p = data + bound[i];
-            const char* end = data + bound[i + 1];
-            std::vector<T>& local = parts[i];
-            local.reserve((bound[i + 1] - bound[i]) / 100);   // rough guess, avoids many reallocations
-            while (p < end) {
-                if (*p == '\n') { ++p; continue; }            // skip blank lines
-                parseLine(p, end, local);
-            }
-        });
-    }
+    for (int i = 0; i < n; ++i)
+        threads.emplace_back([&, i]() { fn(i, data + bound[i], data + bound[i + 1]); });
     for (auto& th : threads) th.join();
     munmap(map, size);
+    return true;
+}
 
-    // Concatenate the per-thread results
-    size_t total = 0;
-    for (const auto& v : parts) total += v.size();
-    out.reserve(total);
-    for (auto& v : parts) {
-        out.insert(out.end(), std::make_move_iterator(v.begin()), std::make_move_iterator(v.end()));
-        std::vector<T>().swap(v);                             // free memory early
-    }
+// Loads a SMALL table into one vector. parseLine(p, end, out) parses ONE line, appends to out
+// and advances p. (Only used for customer/supplier/nation/region, so the final merge is tiny.)
+template <typename T, typename F>
+static bool loadSmallTable(const std::string& path, int num_threads, std::vector<T>& out, F parseLine) {
+    out.clear();
+    std::vector<std::vector<T>> parts(std::max(1, num_threads));
+    bool ok = forEachChunk(path, num_threads, [&](int i, const char* p, const char* end) {
+        while (p < end) {
+            if (*p == '\n') { ++p; continue; }      // skip blank lines
+            parseLine(p, end, parts[i]);
+        }
+    });
+    if (!ok) return false;
+    for (auto& v : parts) out.insert(out.end(), v.begin(), v.end());
     return true;
 }
 
@@ -213,12 +195,10 @@ bool parseArgs(int argc, char* argv[], std::string& r_name, std::string& start_d
 }
 
 // ---------------------------------------------------------------
-// 2) Data reading (.tbl files), parsed in parallel
+// 2) Data reading: only the small tables are loaded into memory
 // ---------------------------------------------------------------
 bool readTPCHData(const std::string& table_path, int num_threads,
                   std::vector<Customer>& customer_data,
-                  std::vector<Order>& orders_data,
-                  std::vector<LineItem>& lineitem_data,
                   std::vector<Supplier>& supplier_data,
                   std::vector<Nation>& nation_data,
                   std::vector<Region>& region_data) {
@@ -226,7 +206,7 @@ bool readTPCHData(const std::string& table_path, int num_threads,
     if (!dir.empty() && dir.back() != '/') dir += '/';
 
     // customer: c_custkey | c_name | c_address | c_nationkey | ...
-    if (!loadTable(dir + "customer.tbl", num_threads, customer_data,
+    if (!loadSmallTable(dir + "customer.tbl", num_threads, customer_data,
             [](const char*& p, const char* end, std::vector<Customer>& out) {
                 Customer c;
                 c.c_custkey = parseInt(p);
@@ -236,34 +216,8 @@ bool readTPCHData(const std::string& table_path, int num_threads,
                 out.push_back(c);
             })) return false;
 
-    // orders: o_orderkey | o_custkey | o_orderstatus | o_totalprice | o_orderdate | ...
-    if (!loadTable(dir + "orders.tbl", num_threads, orders_data,
-            [](const char*& p, const char* end, std::vector<Order>& out) {
-                Order o;
-                o.o_orderkey = parseInt(p);
-                o.o_custkey = parseInt(p);
-                skipField(p); skipField(p);
-                o.o_orderdate = parseDate(p);
-                skipRestOfLine(p, end);
-                out.push_back(o);
-            })) return false;
-
-    // lineitem: l_orderkey | l_partkey | l_suppkey | l_linenumber | l_quantity | l_extendedprice | l_discount | ...
-    if (!loadTable(dir + "lineitem.tbl", num_threads, lineitem_data,
-            [](const char*& p, const char* end, std::vector<LineItem>& out) {
-                LineItem l;
-                l.l_orderkey = parseInt(p);
-                skipField(p);
-                l.l_suppkey = parseInt(p);
-                skipField(p); skipField(p);
-                l.l_extendedprice = parseDouble(p);
-                l.l_discount = parseDouble(p);
-                skipRestOfLine(p, end);
-                out.push_back(l);
-            })) return false;
-
     // supplier: s_suppkey | s_name | s_address | s_nationkey | ...
-    if (!loadTable(dir + "supplier.tbl", num_threads, supplier_data,
+    if (!loadSmallTable(dir + "supplier.tbl", num_threads, supplier_data,
             [](const char*& p, const char* end, std::vector<Supplier>& out) {
                 Supplier s;
                 s.s_suppkey = parseInt(p);
@@ -274,7 +228,7 @@ bool readTPCHData(const std::string& table_path, int num_threads,
             })) return false;
 
     // nation: n_nationkey | n_name | n_regionkey | ...
-    if (!loadTable(dir + "nation.tbl", num_threads, nation_data,
+    if (!loadSmallTable(dir + "nation.tbl", num_threads, nation_data,
             [](const char*& p, const char* end, std::vector<Nation>& out) {
                 Nation n;
                 n.n_nationkey = parseInt(p);
@@ -285,7 +239,7 @@ bool readTPCHData(const std::string& table_path, int num_threads,
             })) return false;
 
     // region: r_regionkey | r_name | ...
-    if (!loadTable(dir + "region.tbl", num_threads, region_data,
+    if (!loadSmallTable(dir + "region.tbl", num_threads, region_data,
             [](const char*& p, const char* end, std::vector<Region>& out) {
                 Region r;
                 r.r_regionkey = parseInt(p);
@@ -298,17 +252,18 @@ bool readTPCHData(const std::string& table_path, int num_threads,
 }
 
 // ---------------------------------------------------------------
-// 3) Query 5 (multithreaded)
+// 3) Query 5 (multithreaded, streaming)
 // ---------------------------------------------------------------
-bool executeQuery5(const std::string& r_name, const std::string& start_date, const std::string& end_date, int num_threads,
+bool executeQuery5(const std::string& table_path,
+                   const std::string& r_name, const std::string& start_date, const std::string& end_date, int num_threads,
                    const std::vector<Customer>& customer_data,
-                   const std::vector<Order>& orders_data,
-                   const std::vector<LineItem>& lineitem_data,
                    const std::vector<Supplier>& supplier_data,
                    const std::vector<Nation>& nation_data,
                    const std::vector<Region>& region_data,
                    std::map<std::string, double>& results) {
     if (num_threads < 1) num_threads = 1;
+    std::string dir = table_path;
+    if (!dir.empty() && dir.back() != '/') dir += '/';
     const int d_start = dateToInt(start_date);
     const int d_end   = dateToInt(end_date);
 
@@ -338,7 +293,7 @@ bool executeQuery5(const std::string& r_name, const std::string& start_date, con
     }
     auto regionNation = [&](int nk) -> bool { return nk >= 0 && nk <= max_nation && in_region[nk]; };
 
-    // The lookup tables below are flat arrays indexed by key (-1 = "not in this region").
+    // The lookup tables are flat arrays indexed by key (-1 = "not in this region").
     // An array lookup is much faster than a hash-map lookup in the hot lineitem loop.
 
     // Step 3: suppliers located in those nations (suppkey -> nationkey)
@@ -355,39 +310,60 @@ bool executeQuery5(const std::string& r_name, const std::string& start_date, con
     for (const auto& c : customer_data)
         if (c.c_custkey >= 0 && regionNation(c.c_nationkey)) cust_nation[c.c_custkey] = static_cast<signed char>(c.c_nationkey);
 
-    // Step 5: orders inside the date range placed by those customers (orderkey -> customer nationkey).
-    // Order keys are unique, so threads write to different array slots and need no lock.
-    int max_order = 0;
-    for (const auto& o : orders_data) max_order = std::max(max_order, o.o_orderkey);
-    std::vector<signed char> order_nation(static_cast<size_t>(max_order) + 1, -1);
-    parallelFor(num_threads, orders_data.size(), [&](int, size_t begin, size_t end) {
-        for (size_t i = begin; i < end; ++i) {
-            const Order& o = orders_data[i];
-            if (o.o_orderdate < d_start || o.o_orderdate >= d_end) continue;
-            if (o.o_custkey < 0 || o.o_custkey > max_cust) continue;
-            signed char cn = cust_nation[o.o_custkey];
-            if (cn >= 0) order_nation[o.o_orderkey] = cn;
-        }
-    });
+    // Step 5: stream orders.tbl. Each thread parses its part of the file and keeps ONLY the orders
+    // that are inside the date range and placed by a customer of the region (a few percent of all orders).
+    struct OrderHit { int key; signed char nation; };
+    std::vector<std::vector<OrderHit>> hits(num_threads);
+    if (!forEachChunk(dir + "orders.tbl", num_threads, [&](int t, const char* p, const char* end) {
+            std::vector<OrderHit>& h = hits[t];
+            while (p < end) {
+                if (*p == '\n') { ++p; continue; }
+                int okey = parseInt(p);                  // o_orderkey
+                int ckey = parseInt(p);                  // o_custkey
+                skipField(p); skipField(p);              // o_orderstatus, o_totalprice
+                int odate = parseDate(p);                // o_orderdate
+                skipRestOfLine(p, end);
+                if (odate < d_start || odate >= d_end) continue;
+                if (ckey < 0 || ckey > max_cust) continue;
+                signed char cn = cust_nation[ckey];
+                if (cn >= 0) h.push_back({okey, cn});
+            }
+        })) return false;
 
-    // Step 6: scan lineitem (the biggest table) in parallel.
-    // Each thread keeps its own revenue array, so no locking is needed in the hot loop.
+    // Merge the (small) hit lists into a flat array: orderkey -> customer nationkey
+    int max_order = 0;
+    for (const auto& h : hits)
+        for (const auto& o : h) max_order = std::max(max_order, o.key);
+    std::vector<signed char> order_nation(static_cast<size_t>(max_order) + 1, -1);
+    for (const auto& h : hits)
+        for (const auto& o : h)
+            if (o.key >= 0) order_nation[o.key] = o.nation;
+
+    // Step 6: stream lineitem.tbl (the biggest file). Parse a line, check the join, add to the
+    // thread's own revenue array. Nothing big is stored, so there is no merge and no locking.
     std::vector<std::vector<double>> local(num_threads);
     const size_t slots = static_cast<size_t>(max_nation) + 1;
-    parallelFor(num_threads, lineitem_data.size(), [&](int t, size_t begin, size_t end) {
-        std::vector<double> rev(slots, 0.0);
-        for (size_t i = begin; i < end; ++i) {
-            const LineItem& li = lineitem_data[i];
-            if (li.l_orderkey < 0 || li.l_orderkey > max_order) continue;
-            signed char on = order_nation[li.l_orderkey];
-            if (on < 0) continue;                                   // order not in region / date range
-            if (li.l_suppkey < 0 || li.l_suppkey > max_supp) continue;
-            // Join condition: c_nationkey = s_nationkey (supp_nation is -1 for suppliers outside the region)
-            if (supp_nation[li.l_suppkey] != on) continue;
-            rev[on] += li.l_extendedprice * (1.0 - li.l_discount);
-        }
-        local[t].swap(rev);
-    });
+    if (!forEachChunk(dir + "lineitem.tbl", num_threads, [&](int t, const char* p, const char* end) {
+            std::vector<double> rev(slots, 0.0);
+            while (p < end) {
+                if (*p == '\n') { ++p; continue; }
+                int okey = parseInt(p);                  // l_orderkey
+                skipField(p);                            // l_partkey
+                int skey = parseInt(p);                  // l_suppkey
+                skipField(p); skipField(p);              // l_linenumber, l_quantity
+                double price = parseDouble(p);           // l_extendedprice
+                double disc  = parseDouble(p);           // l_discount
+                skipRestOfLine(p, end);
+                if (okey < 0 || okey > max_order) continue;
+                signed char on = order_nation[okey];
+                if (on < 0) continue;                    // order not in region / date range
+                if (skey < 0 || skey > max_supp) continue;
+                // Join condition: c_nationkey = s_nationkey (supp_nation is -1 for suppliers outside the region)
+                if (supp_nation[skey] != on) continue;
+                rev[on] += price * (1.0 - disc);
+            }
+            local[t].swap(rev);
+        })) return false;
 
     // Step 7: merge the per-thread results
     results.clear();
