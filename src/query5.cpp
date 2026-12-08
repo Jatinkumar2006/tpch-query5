@@ -2,6 +2,8 @@
 #include <iostream>
 #include <fstream>
 #include <thread>
+#include <atomic>
+#include <chrono>
 #include <algorithm>
 #include <iterator>
 #include <cstring>
@@ -85,79 +87,101 @@ static inline int parseDate(const char*& p) {
     return v;
 }
 
-// Moves p to the start of the next line
+// Moves p to the start of the next line (memchr is much faster than a byte-by-byte loop)
 static inline void skipRestOfLine(const char*& p, const char* end) {
-    while (p < end && *p != '\n') ++p;
-    if (p < end) ++p;
+    const void* nl = memchr(p, '\n', static_cast<size_t>(end - p));
+    p = nl ? static_cast<const char*>(nl) + 1 : end;
 }
 
 // ---------------------------------------------------------------
-// File chunking.
-// The file is memory-mapped and cut into num_threads byte ranges. Each range start is moved
-// forward to the next line start, so every thread parses only complete lines.
-// forEachChunk runs fn(chunk_index, begin, end) on one thread per chunk and waits for all of them.
-// No thread ever stores a big result: fn aggregates into small per-thread state.
+// File chunking with dynamic scheduling.
+// The file is memory-mapped and cut into many small chunks (4 MiB), each one aligned to a line start.
+// Worker threads grab the next free chunk from an atomic counter, so a slow thread or a busy core
+// never leaves the other threads waiting at the end (better load balance than one big range per thread).
+// Chunk boundaries do NOT depend on the thread count, and every chunk writes its own result slot,
+// so the final answer is bit-for-bit identical for any number of threads.
 // ---------------------------------------------------------------
-template <typename F>
-static bool forEachChunk(const std::string& path, int num_threads, F fn) {
-    int fd = open(path.c_str(), O_RDONLY);
-    if (fd < 0) {
-        std::cerr << "Cannot open file: " << path << std::endl;
-        return false;
-    }
-    struct stat st;
-    if (fstat(fd, &st) != 0) {
-        std::cerr << "Cannot stat file: " << path << std::endl;
+static const size_t kChunkBytes = 4u << 20;
+
+struct MappedFile {
+    const char* data = nullptr;
+    size_t size = 0;
+    std::vector<size_t> bound;                       // chunk i = [bound[i], bound[i+1])
+
+    ~MappedFile() { if (data) munmap(const_cast<char*>(data), size); }
+
+    bool openFile(const std::string& path) {
+        int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) {
+            std::cerr << "Cannot open file: " << path << std::endl;
+            return false;
+        }
+        struct stat st;
+        if (fstat(fd, &st) != 0) {
+            std::cerr << "Cannot stat file: " << path << std::endl;
+            close(fd);
+            return false;
+        }
+        size = static_cast<size_t>(st.st_size);
+        if (size == 0) { close(fd); return true; }   // empty file = zero chunks
+        void* map = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
         close(fd);
-        return false;
-    }
-    size_t size = static_cast<size_t>(st.st_size);
-    if (size == 0) {
-        close(fd);
+        if (map == MAP_FAILED) {
+            std::cerr << "Cannot memory-map file: " << path << std::endl;
+            size = 0;
+            return false;
+        }
+        madvise(map, size, MADV_SEQUENTIAL);
+        data = static_cast<const char*>(map);
+
+        size_t n = (size + kChunkBytes - 1) / kChunkBytes;
+        bound.assign(n + 1, 0);
+        bound[n] = size;
+        for (size_t i = 1; i < n; ++i) {             // move every boundary to the next line start
+            size_t pos = i * kChunkBytes;
+            const void* nl = memchr(data + pos, '\n', size - pos);
+            bound[i] = nl ? static_cast<size_t>(static_cast<const char*>(nl) - data) + 1 : size;
+        }
         return true;
     }
-    void* map = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    if (map == MAP_FAILED) {
-        std::cerr << "Cannot memory-map file: " << path << std::endl;
-        return false;
+
+    size_t chunks() const { return bound.empty() ? 0 : bound.size() - 1; }
+
+    // Calls fn(chunk_index, begin, end) for every chunk, spread over num_threads threads.
+    template <typename F>
+    void run(int num_threads, F fn) const {
+        const size_t n = chunks();
+        if (n == 0) return;
+        std::atomic<size_t> next(0);
+        auto worker = [&]() {
+            for (;;) {
+                size_t c = next.fetch_add(1);
+                if (c >= n) break;
+                fn(c, data + bound[c], data + bound[c + 1]);
+            }
+        };
+        size_t nt = std::min<size_t>(static_cast<size_t>(std::max(1, num_threads)), n);
+        std::vector<std::thread> threads;
+        for (size_t t = 1; t < nt; ++t) threads.emplace_back(worker);
+        worker();                                    // the calling thread works too
+        for (auto& th : threads) th.join();
     }
-    madvise(map, size, MADV_SEQUENTIAL);
-    const char* data = static_cast<const char*>(map);
-
-    // Tiny files are not worth splitting
-    int n = (size < (1u << 20)) ? 1 : std::max(1, num_threads);
-
-    // Chunk boundaries, each one aligned to the start of a line
-    std::vector<size_t> bound(n + 1, 0);
-    bound[n] = size;
-    for (int i = 1; i < n; ++i) {
-        size_t pos = size * static_cast<size_t>(i) / n;
-        const void* nl = memchr(data + pos, '\n', size - pos);
-        bound[i] = nl ? static_cast<size_t>(static_cast<const char*>(nl) - data) + 1 : size;
-    }
-
-    std::vector<std::thread> threads;
-    for (int i = 0; i < n; ++i)
-        threads.emplace_back([&, i]() { fn(i, data + bound[i], data + bound[i + 1]); });
-    for (auto& th : threads) th.join();
-    munmap(map, size);
-    return true;
-}
+};
 
 // Loads a SMALL table into one vector. parseLine(p, end, out) parses ONE line, appends to out
-// and advances p. (Only used for customer/supplier/nation/region, so the final merge is tiny.)
+// and advances p. (Only used for customer/supplier/nation/region.)
 template <typename T, typename F>
 static bool loadSmallTable(const std::string& path, int num_threads, std::vector<T>& out, F parseLine) {
     out.clear();
-    std::vector<std::vector<T>> parts(std::max(1, num_threads));
-    bool ok = forEachChunk(path, num_threads, [&](int i, const char* p, const char* end) {
+    MappedFile f;
+    if (!f.openFile(path)) return false;
+    std::vector<std::vector<T>> parts(f.chunks());
+    f.run(num_threads, [&](size_t c, const char* p, const char* end) {
         while (p < end) {
-            if (*p == '\n') { ++p; continue; }      // skip blank lines
-            parseLine(p, end, parts[i]);
+            if (*p == '\n') { ++p; continue; }       // skip blank lines
+            parseLine(p, end, parts[c]);
         }
     });
-    if (!ok) return false;
     for (auto& v : parts) out.insert(out.end(), v.begin(), v.end());
     return true;
 }
@@ -310,25 +334,35 @@ bool executeQuery5(const std::string& table_path,
     for (const auto& c : customer_data)
         if (c.c_custkey >= 0 && regionNation(c.c_nationkey)) cust_nation[c.c_custkey] = static_cast<signed char>(c.c_nationkey);
 
-    // Step 5: stream orders.tbl. Each thread parses its part of the file and keeps ONLY the orders
-    // that are inside the date range and placed by a customer of the region (a few percent of all orders).
+    // Optional timing of the two big phases: run with  Q5_PHASES=1 ./tpch_query5 ...
+    const bool show_phases = std::getenv("Q5_PHASES") != nullptr;
+    auto now = []() { return std::chrono::steady_clock::now(); };
+    auto elapsed = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count();
+    };
+    auto tp0 = now();
+
+    // Step 5: stream orders.tbl. Each chunk keeps ONLY the orders that are inside the date range
+    // and placed by a customer of the region (a few percent of all orders).
     struct OrderHit { int key; signed char nation; };
-    std::vector<std::vector<OrderHit>> hits(num_threads);
-    if (!forEachChunk(dir + "orders.tbl", num_threads, [&](int t, const char* p, const char* end) {
-            std::vector<OrderHit>& h = hits[t];
-            while (p < end) {
-                if (*p == '\n') { ++p; continue; }
-                int okey = parseInt(p);                  // o_orderkey
-                int ckey = parseInt(p);                  // o_custkey
-                skipField(p); skipField(p);              // o_orderstatus, o_totalprice
-                int odate = parseDate(p);                // o_orderdate
-                skipRestOfLine(p, end);
-                if (odate < d_start || odate >= d_end) continue;
-                if (ckey < 0 || ckey > max_cust) continue;
-                signed char cn = cust_nation[ckey];
-                if (cn >= 0) h.push_back({okey, cn});
-            }
-        })) return false;
+    MappedFile ofile;
+    if (!ofile.openFile(dir + "orders.tbl")) return false;
+    std::vector<std::vector<OrderHit>> hits(ofile.chunks());
+    ofile.run(num_threads, [&](size_t c, const char* p, const char* end) {
+        std::vector<OrderHit>& h = hits[c];
+        while (p < end) {
+            if (*p == '\n') { ++p; continue; }
+            int okey = parseInt(p);                  // o_orderkey
+            int ckey = parseInt(p);                  // o_custkey
+            skipField(p); skipField(p);              // o_orderstatus, o_totalprice
+            int odate = parseDate(p);                // o_orderdate
+            skipRestOfLine(p, end);
+            if (odate < d_start || odate >= d_end) continue;
+            if (ckey < 0 || ckey > max_cust) continue;
+            signed char cn = cust_nation[ckey];
+            if (cn >= 0) h.push_back({okey, cn});
+        }
+    });
 
     // Merge the (small) hit lists into a flat array: orderkey -> customer nationkey
     int max_order = 0;
@@ -339,39 +373,59 @@ bool executeQuery5(const std::string& table_path,
         for (const auto& o : h)
             if (o.key >= 0) order_nation[o.key] = o.nation;
 
-    // Step 6: stream lineitem.tbl (the biggest file). Parse a line, check the join, add to the
-    // thread's own revenue array. Nothing big is stored, so there is no merge and no locking.
-    std::vector<std::vector<double>> local(num_threads);
-    const size_t slots = static_cast<size_t>(max_nation) + 1;
-    if (!forEachChunk(dir + "lineitem.tbl", num_threads, [&](int t, const char* p, const char* end) {
-            std::vector<double> rev(slots, 0.0);
-            while (p < end) {
-                if (*p == '\n') { ++p; continue; }
-                int okey = parseInt(p);                  // l_orderkey
-                skipField(p);                            // l_partkey
-                int skey = parseInt(p);                  // l_suppkey
-                skipField(p); skipField(p);              // l_linenumber, l_quantity
-                double price = parseDouble(p);           // l_extendedprice
-                double disc  = parseDouble(p);           // l_discount
-                skipRestOfLine(p, end);
-                if (okey < 0 || okey > max_order) continue;
-                signed char on = order_nation[okey];
-                if (on < 0) continue;                    // order not in region / date range
-                if (skey < 0 || skey > max_supp) continue;
-                // Join condition: c_nationkey = s_nationkey (supp_nation is -1 for suppliers outside the region)
-                if (supp_nation[skey] != on) continue;
-                rev[on] += price * (1.0 - disc);
-            }
-            local[t].swap(rev);
-        })) return false;
+    auto tp1 = now();
 
-    // Step 7: merge the per-thread results
+    // Step 6: stream lineitem.tbl (the biggest file). Every chunk adds into its own revenue array.
+    const size_t slots = static_cast<size_t>(max_nation) + 1;
+    MappedFile lfile;
+    if (!lfile.openFile(dir + "lineitem.tbl")) return false;
+    std::vector<std::vector<double>> chunk_rev(lfile.chunks(), std::vector<double>(slots, 0.0));
+    lfile.run(num_threads, [&](size_t c, const char* p, const char* end) {
+        double* rev = chunk_rev[c].data();
+        while (p < end) {
+            if (*p == '\n') { ++p; continue; }
+            int okey = parseInt(p);                  // l_orderkey
+#ifdef FAST_SKIP
+            // ~97% of lineitems belong to orders that are not in the region/date range:
+            // look the order up right away and jump to the next line without parsing the rest.
+            signed char on = (okey >= 0 && okey <= max_order) ? order_nation[okey] : -1;
+            if (on < 0) { skipRestOfLine(p, end); continue; }
+            skipField(p);                            // l_partkey
+            int skey = parseInt(p);                  // l_suppkey
+            skipField(p); skipField(p);              // l_linenumber, l_quantity
+            double price = parseDouble(p);           // l_extendedprice
+            double disc  = parseDouble(p);           // l_discount
+            skipRestOfLine(p, end);
+            if (skey < 0 || skey > max_supp) continue;
+            if (supp_nation[skey] != on) continue;
+#else
+            skipField(p);                            // l_partkey
+            int skey = parseInt(p);                  // l_suppkey
+            skipField(p); skipField(p);              // l_linenumber, l_quantity
+            double price = parseDouble(p);           // l_extendedprice
+            double disc  = parseDouble(p);           // l_discount
+            skipRestOfLine(p, end);
+            if (okey < 0 || okey > max_order) continue;
+            signed char on = order_nation[okey];
+            if (on < 0) continue;                    // order not in region / date range
+            if (skey < 0 || skey > max_supp) continue;
+            // Join condition: c_nationkey = s_nationkey (supp_nation is -1 for suppliers outside the region)
+            if (supp_nation[skey] != on) continue;
+#endif
+            rev[on] += price * (1.0 - disc);
+        }
+    });
+
+    auto tp2 = now();
+    if (show_phases)
+        std::cerr << "[phase] orders: " << elapsed(tp0, tp1) << " ms, lineitem: " << elapsed(tp1, tp2) << " ms" << std::endl;
+
+    // Step 7: merge the per-chunk results in chunk order (same order for every thread count)
     results.clear();
     for (int nk = 0; nk <= max_nation; ++nk) {
         if (!in_region[nk]) continue;
         double sum = 0.0;
-        for (int t = 0; t < num_threads; ++t)
-            if (!local[t].empty()) sum += local[t][nk];
+        for (const auto& rev : chunk_rev) sum += rev[nk];
         if (sum > 0.0) results[nation_name[nk]] = sum;
     }
     return true;
